@@ -1493,6 +1493,11 @@ func (w *windowsWebviewWindow) show() {
 	// Show WebView if navigation has completed
 	if w.webviewNavigationCompleted {
 		w.chromium.Show()
+		// The controller just answered a COM call, so it is safe to probe:
+		// correct a rasterization scale Edge left at another monitor's value
+		// across a hide/show round trip (no WM_DPICHANGED reaches us for
+		// those, and the un-minimise resync never runs on this path).
+		w.resyncWebviewScaleAfterShow()
 		// Cancel timeout since we can show immediately
 		if w.visibilityTimeout != nil {
 			w.visibilityTimeout.Stop()
@@ -2021,6 +2026,9 @@ func (w *windowsWebviewWindow) WndProc(msg uint32, wparam, lparam uintptr) uintp
 				if (w.windowShown || w.showRequested) && w.webviewNavigationCompleted &&
 					w.chromium != nil && w.chromium.GetController() != nil {
 					_ = w.chromium.Show()
+					// Controller just proved responsive; fix a scale Edge left
+					// stale across the mixed-DPI minimise/restore transition.
+					w.resyncWebviewScaleAfterShow()
 				}
 				w.parent.emit(events.Windows.WindowUnMinimise)
 			}
@@ -2052,6 +2060,9 @@ func (w *windowsWebviewWindow) WndProc(msg uint32, wparam, lparam uintptr) uintp
 				if (w.windowShown || w.showRequested) && w.webviewNavigationCompleted &&
 					w.chromium != nil && w.chromium.GetController() != nil {
 					_ = w.chromium.Show()
+					// Controller just proved responsive; fix a scale Edge left
+					// stale across the mixed-DPI minimise/restore transition.
+					w.resyncWebviewScaleAfterShow()
 				}
 				w.parent.emit(events.Windows.WindowUnMinimise)
 			}
@@ -2414,6 +2425,60 @@ func (w *windowsWebviewWindow) resyncWebviewDPIAfterUnminimiseIfDPIChanged() {
 		return
 	}
 	w.resyncWebviewDPIAfterMinimise()
+}
+
+// resyncWebviewScaleAfterShow is the show-path counterpart of
+// resyncWebviewRasterizationScale. With ShouldDetectMonitorScaleChanges
+// re-enabled (windowed hosting, setupChromium) WebView2 owns the rasterization
+// scale and every host-side resync stands down — and the un-minimise resync
+// additionally returns early whenever GetDpiForWindow still matches
+// lastKnownDPI. Together that leaves a hole on transitions where the window
+// never visibly moves: hide/show round trips (minimize-to-tray reopen, global
+// show/hide hotkeys) and restores that re-anchor the window onto another
+// monitor without a fresh WM_DPICHANGED reaching this WndProc. Edge's
+// automatic detection can miss the DPI change on those and leave the scale at
+// the other monitor's value, rendering the whole UI at the wrong zoom until a
+// manual resize (WebView2Feedback #5834 family). Callers invoke this
+// exclusively immediately after a successful chromium.Show() on the same
+// controller, so the #5605 "controller may be suspended — do not touch it"
+// concern behind the DPI-equal fast path does not apply: the controller has
+// just answered a COM call. The helper then only reads the scale and writes
+// it back when it provably disagrees with the window's current DPI, keeping
+// the one-writer discipline everywhere else (drag transitions still belong to
+// Edge alone). A bare re-put does not make WebView2 re-lay out content whose
+// bounds are unchanged (#5677), so the bounds are re-asserted afterwards.
+func (w *windowsWebviewWindow) resyncWebviewScaleAfterShow() {
+	// Host-managed mode (detection off): resyncWebviewRasterizationScale owns
+	// the corrections on the WM_DPICHANGED / un-minimise paths; a second
+	// writer here would only race it.
+	if !w.monitorScaleDetectionOn {
+		return
+	}
+	controller := w.chromium.GetController()
+	if controller == nil {
+		return
+	}
+	controller3 := controller.GetICoreWebView2Controller3()
+	if controller3 == nil {
+		return
+	}
+	dpiX, _ := w.DPI()
+	if dpiX == 0 {
+		return
+	}
+	scale := float64(dpiX) / 96.0
+	// Same tolerance as resyncWebviewRasterizationScale: GetRasterizationScale
+	// is a float that need not be bit-identical to dpi/96 for non-25% steps.
+	current, err := controller3.GetRasterizationScale()
+	if err != nil || math.Abs(current-scale) < 0.001 {
+		return
+	}
+	if err := controller3.PutRasterizationScale(scale); err != nil {
+		globalApplication.error("failed to update WebView2 rasterization scale after show: %s", err)
+		return
+	}
+	globalApplication.debug("webview2: corrected stale rasterization scale after show", "was", current, "set", scale, "dpi", dpiX)
+	w.chromium.Resize()
 }
 
 // crossPermissionToWebView2Kind maps a cross-platform PermissionType to the
